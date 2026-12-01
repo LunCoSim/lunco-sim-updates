@@ -41,6 +41,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Cargo retries transient registry and git failures itself. The git CLI
+  # retries and reports TLS failures more reliably than cargo's libgit2.
+  CARGO_NET_RETRY: '10'
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_HTTP_TIMEOUT: '120'
   VELOPACK_CLI_VERSION: '1.2.110-ge826545'
 
 permissions:
@@ -216,6 +221,7 @@ jobs:
               libwayland-dev libxkbcommon-dev
               libx11-dev xorg-dev
             cross_target: ''    # no cross-compile on Linux
+            cargo_workspaces: source -> target
 
           - label: macOS ARM64
             os: macos-15
@@ -228,6 +234,7 @@ jobs:
             # twice more with --target. The cross builds use a separate
             # target/<triple>/ subdir so they don't overwrite the native ones.
             cross_target: x86_64-apple-darwin
+            cargo_workspaces: source -> target
 
           - label: Windows x86_64
             os: windows-latest
@@ -235,6 +242,9 @@ jobs:
             arch: x86_64
             apt_pkgs: ''
             cross_target: ''    # no cross-compile on Windows
+            cargo_workspaces: |
+              source -> target
+              source/.ci-velopack -> target
 
     runs-on: ${{ matrix.os }}
     # Force bash on all platforms — our build scripts are bash. On Windows
@@ -264,6 +274,30 @@ jobs:
           path: source
           fetch-depth: 1
 
+      # `retry <command...>` reruns a network command with linear backoff.
+      # Every download in this job that has no retry of its own goes through it.
+      - name: Install download retry helper
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/retry" <<'EOF'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          attempts=5
+          for ((attempt = 1; ; attempt++)); do
+            "$@" && exit 0
+            status=$?
+            if ((attempt >= attempts)); then
+              echo "::error::'$*' failed after $attempt attempts (exit $status)" >&2
+              exit "$status"
+            fi
+            delay=$((attempt * 30))
+            echo "::warning::'$*' failed (attempt $attempt/$attempts, exit $status); retrying in ${delay}s" >&2
+            sleep "$delay"
+          done
+          EOF
+          chmod +x "$RUNNER_TEMP/bin/retry"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
       - name: Verify macOS packaging arguments
         if: matrix.platform == 'macos'
         run: python3 -m unittest scripts.tests.test_dev_release_contract.DevReleaseContractTests.test_velopack_arguments_support_empty_options_under_nounset
@@ -282,7 +316,7 @@ jobs:
       - name: Install Velopack CLI
         if: matrix.platform != 'windows'
         run: |
-          dotnet tool install --global vpk --version "$VELOPACK_CLI_VERSION"
+          retry dotnet tool install --global vpk --version "$VELOPACK_CLI_VERSION"
           echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
 
       # Match rust-toolchain.toml and OpenUSD's minimum compiler version.
@@ -301,21 +335,25 @@ jobs:
           path: source/.ci-velopack
           fetch-depth: 0
 
-      # Cache the cargo registry + git checkouts. The target/ dir is
-      # cached separately by swatinem/rust-cache which keys on
-      # Cargo.lock + OS + rust-toolchain. sccache was removed — its
-      # GitHub Actions cache backend (SCCACHE_GHA_ENABLED) is flaky
-      # (Azure 400 outages kill the build at the first rustc invocation).
-      # swatinem/rust-cache on target/ is the bigger, reliable win.
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      # rust-cache restores ~/.cargo (registry + git) and each workspace's
+      # target/ dependency artifacts, keyed on the lockfiles and toolchain.
+      # It runs before the first cargo command, including the Windows
+      # Velopack fork build, whose workspace is cached alongside LunCoSim's.
+      - name: Cache Cargo home and target directories
+        uses: swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ matrix.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ matrix.os }}-cargo-registry-
+          workspaces: ${{ matrix.cargo_workspaces }}
+          key: ${{ matrix.platform }}-${{ matrix.arch }}
+
+      # Download every locked crate and git dependency for all targets up
+      # front, so later cargo commands, including the macOS cross build, read
+      # only the local Cargo home.
+      - name: Prefetch Cargo dependencies
+        run: |
+          retry cargo fetch --locked
+          if [ -d .ci-velopack ]; then
+            (cd .ci-velopack && retry cargo fetch --locked)
+          fi
 
       - name: Build Windows Velopack CLI
         if: matrix.platform == 'windows'
@@ -327,20 +365,15 @@ jobs:
           # ship the optimized native helpers through that lookup path.
           mkdir -p target/debug
           cp target/release/{setup.exe,stub.exe,update.exe,velopack_wix.dll} target/debug/
-          dotnet build src/vpk/Velopack.Vpk/Velopack.Vpk.csproj -c Debug -f net8.0
+          retry dotnet restore src/vpk/Velopack.Vpk/Velopack.Vpk.csproj
+          dotnet build src/vpk/Velopack.Vpk/Velopack.Vpk.csproj -c Debug -f net8.0 --no-restore
           echo "$GITHUB_WORKSPACE/source/.ci-velopack/build/Debug/net8.0" >> "$GITHUB_PATH"
 
       - name: Install Linux system dependencies
         if: matrix.platform == 'linux' && matrix.apt_pkgs != ''
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ${{ matrix.apt_pkgs }}
-
-      - name: Cache target directory
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: source -> source/target
-          key: ${{ matrix.platform }}-${{ matrix.arch }}
+          retry sudo apt-get -o Acquire::Retries=5 update -qq
+          retry sudo apt-get -o Acquire::Retries=5 install -y -qq ${{ matrix.apt_pkgs }}
 
       # Keep the downloaded and processed runtime payload across successful
       # nightly runs. The manifest hash invalidates this cache when a source,
@@ -353,6 +386,11 @@ jobs:
           key: ${{ matrix.platform }}-native-assets-${{ hashFiles('source/assets/manifests/*.toml') }}
           restore-keys: |
             ${{ matrix.platform }}-native-assets-
+
+      # The downloader retries individual transfers; this retries the whole
+      # bundle. build_native.sh then verifies the populated cache in place.
+      - name: Download runtime asset bundle
+        run: retry cargo run -q -p lunco-assets -- download --bundle luncosim-native
 
       # ── Build + package LunCoSim (native arch) ──────────────────────────
       - name: Verify native destination identities
@@ -502,7 +540,7 @@ jobs:
       # but avoids the unavailable macos-13 runner entirely.
       - name: Add cross-compile target
         if: matrix.cross_target != ''
-        run: rustup target add ${{ matrix.cross_target }}
+        run: retry rustup target add ${{ matrix.cross_target }}
 
       - name: Build LunCoSim (cross ${{ matrix.cross_target }})
         if: matrix.cross_target != ''
