@@ -11,6 +11,7 @@
 # (arm64 + x86_64 cross-compiled on Apple Silicon), and Windows (x86_64).
 # Each build includes the app's assets, docs, skills, and cache. The nightly
 # installers and Velopack update files publish together in one GitHub release.
+# The README's installer links are refreshed after the release publishes.
 #
 # Trigger: every night at 22:00 UTC, or manually from the Actions tab.
 #   https://github.com/LunCoSim/lunco-sim-updates/actions/workflows/nightly.yml
@@ -668,3 +669,33 @@ jobs:
             --notes-file update_notes.md \
             --prerelease \
             --latest=false
+
+  # ── Refresh the README installer links ──────────────────────────────────
+  # A separate job, so a failed refresh can be re-run without publishing again.
+  readme:
+    needs: release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Refresh installer links
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | python3 scripts/update_release_readme.py
+
+      - name: Publish README changes
+        run: |
+          if git diff --quiet -- README.md; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "Refresh nightly installer links"
+          git push origin HEAD:refs/heads/main
