@@ -96,7 +96,7 @@ jobs:
         working-directory: workflow-repo
         env:
           LUNCO_NIGHTLY_SOURCE_PATH: ${{ github.workspace }}/source
-        run: python3 -m unittest scripts.tests.test_nightly_release_contract
+        run: python3 -m unittest scripts.tests.test_nightly_release_contract scripts.tests.test_announce_nightly
 
       - name: Verify release versions and artifact staging
         working-directory: source
@@ -699,3 +699,41 @@ jobs:
           git add README.md
           git commit -m "Refresh nightly installer links"
           git push origin HEAD:refs/heads/main
+
+  # ── Tell Hyperdrive that the nightly is out ─────────────────────────────
+  # Hyperdrive writes the public build update (X, LinkedIn, Telegram) from the
+  # commit messages of this build. A separate job, so it can be re-run without
+  # publishing again; Hyperdrive handles each build once. A failure here does
+  # not fail the nightly. A release with a custom tag is a test and is not
+  # announced.
+  announce:
+    needs: [meta, release]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || !inputs.release_tag)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - name: Check out this workflow revision
+        uses: actions/checkout@v4
+        with:
+          path: workflow-repo
+          ref: ${{ github.sha }}
+
+      - name: Check out the pinned LunCoSim source commit
+        uses: actions/checkout@v4
+        with:
+          repository: LunCoSim/lunco-sim
+          ref: ${{ needs.meta.outputs.source_sha }}
+          path: source
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Send the commits of this build to Hyperdrive
+        working-directory: workflow-repo
+        env:
+          RELEASE_TAG: ${{ needs.meta.outputs.release_tag }}
+          RELEASE_NOTES: ${{ needs.meta.outputs.release_notes }}
+          HYPERDRIVE_NIGHTLY_WEBHOOK_URL: ${{ secrets.HYPERDRIVE_NIGHTLY_WEBHOOK_URL }}
+          HYPERDRIVE_NIGHTLY_WEBHOOK_SECRET: ${{ secrets.HYPERDRIVE_NIGHTLY_WEBHOOK_SECRET }}
+        run: python3 scripts/announce_nightly.py --source "$GITHUB_WORKSPACE/source"
